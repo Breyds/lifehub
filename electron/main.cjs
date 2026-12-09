@@ -23,6 +23,7 @@ const telegramSync=require('./telegram-sync.cjs');
 const {validateBlackouts}=require('./power.cjs');
 const {cleanPowerAddress}=require('./power-address.cjs');
 const {readDtekSchedule}=require('./dtek-live.cjs');
+const {refreshPowerState,canRefreshPower}=require('./power-refresh.cjs');
 const {normalizeGroup,fetchMirror}=require('./dtek-mirror.cjs');
 const {fetchYoutubeTrends,nicheRadar}=require('./youtube-trends.cjs');
 const ytStudio=require('./youtube-studio.cjs');
@@ -203,10 +204,10 @@ ipcMain.handle('tasks:delete',(_event,id)=>{if(typeof id!=='string')return false
 ipcMain.handle('tasks:toggle',(_event,id,date)=>{
  if(!validDate(date))throw new Error('Некоректна дата');const t=idFind(id);if(!t)throw new Error('Завдання не знайдено');
  if(!occurs(t,date)&&t.recurrence!=='none')throw new Error('На цю дату завдання не заплановане');
- const key=occurrenceKey(t,date);
+ const before=JSON.parse(JSON.stringify(t)),key=occurrenceKey(t,date);
  if(t.progressType==='counter'||t.progressType==='minutes'){updateProgress(t,date,taskDone(t,date)?-progressFor(t,date):Number(t.target||1)-progressFor(t,date));}
  else {const i=t.completions.indexOf(key);if(i>=0)t.completions.splice(i,1);else t.completions.push(key);}
- save();return true;
+ try{save();}catch(e){Object.assign(t,before);throw e;}return t;
 });
 ipcMain.handle('tasks:progress',(_event,id,date,delta)=>{
  const t=idFind(id);if(!t)throw new Error('Завдання не знайдено');
@@ -278,45 +279,27 @@ ipcMain.handle('telegram:test',async()=>{if(!db.telegram?.tokenEncrypted||!db.te
 ipcMain.handle('telegram:enable',(_event,enabled)=>{if(!db.telegram?.chatId)throw new Error('Спочатку прив’яжи бота');db.telegram.enabled=!!enabled;save();if(db.telegramCloud?.url)void syncTelegramCloud();return true;});
 ipcMain.handle('telegram:disconnect',()=>{if(db.telegramCloud?.url)throw Error('Спочатку відключи хмарний сервер');db.telegram={tokenEncrypted:'',chatId:'',enabled:false,pendingCode:'',pendingExpiry:0,offset:0};save();return true;});
 ipcMain.handle('power:save',(_event,raw)=>{validateBlackouts(raw);db.blackoutSchedule=String(raw||'').trim().slice(0,320);save();return true;});
-ipcMain.handle('power:address-save',(_event,address)=>{const next=cleanPowerAddress(address);if(JSON.stringify(next)!==JSON.stringify(db.powerAddress)){db.powerGroup='';db.powerGroupOrigin='';db.powerLive={status:'not-checked',checkedAt:'',source:'',intervals:[],message:'Адресу змінено. Чергу треба перевірити повторно.'};}db.powerAddress=next;save();return true;});
-let powerFetching=false;
+ipcMain.handle('power:address-save',(_event,address)=>{const next=cleanPowerAddress(address);if(JSON.stringify(next)!==JSON.stringify(db.powerAddress)){powerGeneration++;db.powerGroup='';db.powerGroupOrigin='';db.powerLive={status:'not-checked',checkedAt:'',source:'',intervals:[],message:'Адресу змінено. Чергу треба перевірити повторно.'};}db.powerAddress=next;save();return true;});
+let powerFetching=null,powerGeneration=0;
 async function refreshPowerSchedule(force=false){
- if(powerFetching)return db.powerLive;
- if(!db.powerAddress?.house)return db.powerLive;
- const age=Date.now()-Date.parse(db.powerLive?.checkedAt||'');
- if(Number.isFinite(age)&&age<(force?2*60*1000:4*60*60*1000)){
-  if(force)throw new Error('Повторна перевірка можлива через кілька хвилин.');
-  return db.powerLive;
- }
- powerFetching=true;
- try{
-  let fresh=await readDtekSchedule(BrowserWindow,db.powerAddress);
-  const detected=normalizeGroup(fresh.group);
-  if(detected){db.powerGroup=detected;db.powerGroupOrigin='official';}
-  if(db.powerGroup){
-   try{
-    const mirror=await fetchMirror(db.powerGroup);
-    if(fresh.status==='verified'){
-     // The official daily slots take precedence. Weekly slots are explicitly tentative.
-     fresh={...fresh,group:db.powerGroup,groupSource:'official',weeklyDays:mirror.weeklyDays||[],forecastSource:mirror.source,forecastUpdatedAt:mirror.sourceUpdatedAt,forecastStale:mirror.status==='stale'};
-    }else if(['mirror','stale'].includes(mirror.status)){
-     const queueNote=db.powerGroupOrigin==='official'?'Чергу визначено за адресою в ДТЕК. ':'Чергу введено вручну — відповідність адресі не перевірено. ';
-     fresh={...mirror,groupSource:db.powerGroupOrigin,message:queueNote+mirror.message};
-    }else fresh={...fresh,group:db.powerGroup,groupSource:db.powerGroupOrigin,message:fresh.message+' Дзеркало: '+mirror.message};
-   }catch(error){
-    fresh={...fresh,group:db.powerGroup,groupSource:db.powerGroupOrigin,message:fresh.message+' Резервне джерело: '+String(error?.message||error).slice(0,130)};
-   }
-  }else fresh={...fresh,message:fresh.message+' Чергу для адреси не підтверджено; перевір її на сайті ДТЕК.'};
-  // Never treat a failed fresh request as confirmation of old intervals.
-  if(['verified','mirror','stale'].includes(fresh.status)||(!db.powerLive?.days?.length&&!db.powerLive?.weeklyDays?.length))db.powerLive=fresh;
-  else db.powerLive={...db.powerLive,status:'stale',message:'Не вдалося оновити графік: '+fresh.message,lastAttemptAt:fresh.checkedAt};
-  save();return db.powerLive;
- }finally{powerFetching=false;}
+ if(powerFetching)return powerFetching;
+ if(!db.powerAddress?.house&&!db.powerGroup)return db.powerLive;
+ if(!canRefreshPower(db.powerLive,force,Date.now()))return db.powerLive;
+ const generation=powerGeneration,address={...db.powerAddress},group=db.powerGroup,origin=db.powerGroupOrigin,previous=db.powerLive;
+ const job=(async()=>{
+  const result=await refreshPowerState({address,group,origin,previous},{official:a=>readDtekSchedule(BrowserWindow,a),mirror:fetchMirror});
+  if(generation!==powerGeneration)return db.powerLive;
+  db.powerGroup=result.group;db.powerGroupOrigin=result.origin;
+  if(result.origin==='official')db.powerGroupOrigin='official';
+  db.powerLive=result.live;save();return db.powerLive;
+ })();
+ powerFetching=job;
+ try{return await job;}finally{if(powerFetching===job)powerFetching=null;}
 }
 ipcMain.handle('power:group-save',(_event,raw)=>{
  const group=normalizeGroup(raw);
  if(raw&& !group)throw new Error('Обери чергу від 1.1 до 6.2');
- db.powerGroup=group;db.powerGroupOrigin=group?'manual':'';
+ powerGeneration++;db.powerGroup=group;db.powerGroupOrigin=group?'manual':'';
  db.powerLive={status:'not-checked',checkedAt:'',source:'',intervals:[],days:[],message:'Чергу збережено. Онови графік.'};save();return true;
 });
 ipcMain.handle('power:fetch',()=>refreshPowerSchedule(true));

@@ -1,0 +1,7 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {refreshPowerState,canRefreshPower}=require('../electron/power-refresh.cjs');
+const now=new Date('2026-12-09T12:00:00Z'),day={date:'2026-12-09',slots:[{start:'00:00',end:'01:00',status:'off'}]},backup={status:'mirror',group:'GPV3.2',days:[day],weeklyDays:[],intervals:[],checkedAt:now.toISOString(),message:'mirror'};
+test('manual queue works without address and does not call restricted DTEK lookup',async()=>{const x=await refreshPowerState({address:{},group:'3.2',origin:'manual'},{official:()=>{throw Error('must not call');},mirror:async g=>{assert.equal(g,'GPV3.2');return backup;},clock:()=>now});assert.equal(x.live.status,'mirror');assert.equal(x.origin,'manual');});
+test('failed sources preserve last same-queue schedule as stale, not verified',async()=>{const x=await refreshPowerState({address:{house:'1'},group:'3.2',origin:'official',previous:backup},{official:async()=>{throw Error('HTTP 403');},mirror:async()=>{throw Error('offline');},clock:()=>now});assert.equal(x.live.status,'stale');assert.deepEqual(x.live.days,[day]);assert.deepEqual(x.live.intervals,[]);assert.match(x.live.message,/403/);});
+test('retry uses last attempt and never requires a two minute wait after failure',()=>{assert.equal(canRefreshPower({...backup,status:'unavailable',lastAttemptAt:now.toISOString()},true,+now+16000),true);assert.equal(canRefreshPower(backup,true,+now+1000),false);assert.equal(canRefreshPower(backup,true,+now+31000),true);});

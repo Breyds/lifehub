@@ -91,12 +91,14 @@ function App(){
  const [upcomingMode,setUpcomingMode]=useState<'tomorrow'|'important'>('tomorrow');
  const [durationUnit,setDurationUnit]=useState<'min'|'hour'>('min');
  const [confirmTask,setConfirmTask]=useState<Task|null>(null);
+ const taskEpoch=useRef(0),pendingTasks=useRef(new Map<string,Task>());
+ const [optimisticTasks,setOptimisticTasks]=useState<Record<string,Task>>({});
  const refreshJob=useRef<Promise<void>|null>(null),refreshDirty=useRef(false),initialLoad=useRef(true),mounted=useRef(true);
  const [loadError,setLoadError]=useState('');
  const refresh=useCallback(async()=>{
   refreshDirty.current=true;
   if(refreshJob.current)return refreshJob.current;
-  const job=(async()=>{do{refreshDirty.current=false;try{const next=await window.lifehub.load();if(!mounted.current)return;setSnapshot(next);setLoadError('');if(initialLoad.current){initialLoad.current=false;setPage(next.preferences.startupPage||'today');}}catch(e){if(!mounted.current)return;const message=e instanceof Error?e.message:String(e);setLoadError(message);setToast(message);}}while(refreshDirty.current&&mounted.current);})();
+  const job=(async()=>{do{refreshDirty.current=false;const epoch=taskEpoch.current;try{const next=await window.lifehub.load();if(!mounted.current)return;if(epoch!==taskEpoch.current){refreshDirty.current=true;continue;}setSnapshot(next);setLoadError('');if(initialLoad.current){initialLoad.current=false;setPage(next.preferences.startupPage||'today');}}catch(e){if(!mounted.current)return;const message=e instanceof Error?e.message:String(e);setLoadError(message);setToast(message);}}while(refreshDirty.current&&mounted.current);})();
   refreshJob.current=job;
   try{await job;}finally{if(refreshJob.current===job)refreshJob.current=null;}
  },[]);
@@ -112,7 +114,17 @@ function App(){
   setWorking(true);try{if(editing)await window.lifehub.editTask(editing,form);else await window.lifehub.addTask(form);await refresh();setToast('Завдання збережено');setModal(false);}catch(err){showError(err);}finally{setWorking(false);}
  }
  function changePage(p:string){if(p==='settings'&&page!=='settings')setPreviousPage(page);setPage(p);setMenuOpen(false);}
- const tasks=snapshot?.tasks||[];
+ const tasks=useMemo(()=>(snapshot?.tasks||[]).map(t=>optimisticTasks[t.id]||t),[snapshot?.tasks,optimisticTasks]);
+ async function toggleImmediate(t:Task,date:string){
+  if(pendingTasks.current.has(t.id))return;
+  const key=t.recurrence==='none'?t.dueDate:date,done=isDone(t,date),completions=t.completions.filter(d=>d!==key);
+  if(!done)completions.push(key);
+  const next={...t,completions,...(['counter','minutes'].includes(t.progressType||'')?{progress:{...t.progress,[key]:done?0:Number(t.target||1)}}:{})};
+  pendingTasks.current.set(t.id,next);setOptimisticTasks(old=>({...old,[t.id]:next}));
+  try{const saved=await window.lifehub.toggleTask(t.id,date);taskEpoch.current++;setSnapshot(old=>old?{...old,tasks:old.tasks.map(x=>x.id===saved.id?saved:x)}:old);}
+  catch(e){showError(e);}
+  finally{pendingTasks.current.delete(t.id);setOptimisticTasks(old=>{const copy={...old};delete copy[t.id];return copy;});void refresh();}
+ }
  const dayTasks=useMemo(()=>tasks.filter(t=>scheduledOccurs(t,selectedDate)).sort((a,b)=>(isDone(a,selectedDate)?1:0)-(isDone(b,selectedDate)?1:0)||(a.time||'99:99').localeCompare(b.time||'99:99')),[tasks,selectedDate]);
  const completed=dayTasks.filter(t=>isDone(t,selectedDate)).length;
  const estimatedMinutes=dayTasks.filter(t=>!isDone(t,selectedDate)).reduce((sum,t)=>sum+Number(t.durationMin||0),0);
@@ -143,7 +155,7 @@ function App(){
   };
   return <article className={`task lh-agenda-task ${done?'task-done':''} priority-${t.priority||'normal'}`} key={t.id} style={{'--priority-color':priorityColors[t.priority||'normal']} as CSSProperties}>
     <div className="lh-agenda-time"><strong>{t.time||'—'}</strong><small>{t.time?'ПОЧАТОК':'ВЕСЬ ДЕНЬ'}</small></div>
-    <button className={`task-check ${done?'checked':''}`} disabled={unavailable} aria-label={done?'Скасувати виконання':'Відмітити виконаним'} onClick={()=>void safe(()=>window.lifehub.toggleTask(t.id,date))}>{done&&<Check size={15}/>}</button>
+    <button className={`task-check ${done?'checked':''}`} disabled={unavailable||!!optimisticTasks[t.id]} aria-label={done?'Скасувати виконання':'Відмітити виконаним'} onClick={()=>void toggleImmediate(t,date)}>{done&&<Check size={15}/>}</button>
     <div className="task-body" onClick={()=>setExpanded(expanded===t.id?null:t.id)} role="button" tabIndex={0} onKeyDown={e=>{if(e.key==='Enter')setExpanded(expanded===t.id?null:t.id);}}>
       <span className="task-title"><TaskServiceIcon title={t.title}/>{t.title}</span>
       <div className="task-meta"><span className={`tag ${tone}`}><CatIcon size={12}/>{categories.find(c=>c.id===t.category)?.title}</span><span className={`hub-priority priority-${t.priority||'normal'}`}>{priorityNames[t.priority||'normal']}</span>{!!t.durationMin&&<span><Timer size={12}/> {durationText(t.durationMin)}</span>}{showDate&&<span><CalendarDays size={12}/>{t.dueDate}</span>}{t.recurrence!=='none'&&<span><RotateCcw size={12}/>{repeatLabels[t.recurrence]}</span>}</div>
@@ -195,7 +207,7 @@ function App(){
        </aside></div>
       {!tasks.length&&<section className="starter"><div><Lightbulb size={22}/><strong>Швидкий старт</strong><span>Можеш додати регулярний шаблон тільки якщо він тобі підходить.</span></div><button className="button outline" onClick={()=>void templateVideo()}>+ Rank Daily о 19:00</button></section>}
     </>}
-    {page==='allTasks'&&<AllTasksPage tasks={tasks} onAdd={()=>showAdd('personal',today())} onEdit={showEdit} onDelete={setConfirmTask} onToggle={(task,date)=>{void safe(()=>window.lifehub.toggleTask(task.id,date),'Відмітку оновлено');}} onMove={(task,date)=>{void safe(()=>window.lifehub.editTask(task.id,{...task,dueDate:date}),'Перенесено на сьогодні');}}/>}
+    {page==='allTasks'&&<AllTasksPage tasks={tasks} onAdd={()=>showAdd('personal',today())} onEdit={showEdit} onDelete={setConfirmTask} onToggle={(task,date)=>{void toggleImmediate(task,date);}} onMove={(task,date)=>{void safe(()=>window.lifehub.editTask(task.id,{...task,dueDate:date}),'Перенесено на сьогодні');}}/>}
     {page==='power'&&<PowerPage snapshot={snapshot} refresh={refresh} report={setToast}/>}
     {page==='study'&&<PlannerPage categoryFilter="study" heading="Навчання та дедлайни" snapshot={snapshot} refresh={refresh} report={setToast} onAddTask={(d)=>showAdd('study',d)} onEditTask={showEdit} onDeleteTask={setConfirmTask}/>}
     {page==='lifeplanner'&&<LifePlanner snapshot={snapshot} refresh={refresh} report={setToast}/>}

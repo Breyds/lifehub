@@ -148,7 +148,7 @@ declare global {
     analyzeFoodPhoto:()=>Promise<{title:string;calories:number|null;protein:number|null;note:string;photoData:string}|null>;
     editTask:(id:string,task:TaskInput)=>Promise<Task>;
     deleteTask:(id:string)=>Promise<boolean>;
-    toggleTask:(id:string,date:string)=>Promise<boolean>;
+    toggleTask:(id:string,date:string)=>Promise<Task>;
     setKey:(key:string)=>Promise<boolean>;
     removeKey:()=>Promise<boolean>;
     aiPlan:(prompt:string,today:string)=>Promise<Plan>;
